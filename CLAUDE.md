@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-`@stevygee/master-builder` is a CLI (`bin/index.js`) that other projects (mostly WordPress themes/plugins) install as a dev dependency to compile JS/JSX and SCSS with esbuild, copy assets, and package a distributable ZIP. It is plain ESM JavaScript (`"type": "module"`), with no TypeScript, test suite, or linter.
+`@stevygee/master-builder` is a CLI (`bin/index.js`) that other projects (mostly WordPress themes/plugins) install as a dev dependency to compile JS/JSX and SCSS with esbuild, copy assets, and package a distributable ZIP. It is plain ESM JavaScript (`"type": "module"`), with no TypeScript or linter.
 
 Target Node 26 (`.nvmrc`).
 
@@ -18,7 +18,14 @@ Run from the repo root; the root `.master-builder` config builds the files in `e
 - `node bin/index.js build config=.master-builder-wordpress-example`: use another config file (must be argv[3], `config=<filename>`, relative to cwd).
 - `npm run serve`: serve `dist/packages/master-builder` on :8080 to view `example/index.html`.
 
-There are no tests. Verify changes by running the commands above and inspecting `js/`, `css/`, `images/`, and `dist/` (all gitignored build output). To test against a real project, point that project's dependency at a sibling checkout (`"@stevygee/master-builder": "../master-builder"`) and `npm install`.
+## Tests
+
+- `npm test`: runs all tests (`node:test`, no extra dependencies; takes ~30 s).
+- `node --test test/build.test.js`: one file; add `--test-name-pattern="deploy"` to filter by name.
+
+Tests are integration tests: `src/config.js` reads `cwd` and `argv` at import time, so each test creates a temp project (`createProject( baseProject( {...} ) )` in `test/helpers.js`) and runs `bin/index.js` as a child process. Dev-mode tests use `startDev()`/`startBuilder()` and must `stop()` the watcher. `test/known-issues.test.js` holds one `todo` test per bug in `docs/known-issues.md`; they fail without failing the suite. When fixing a bug, remove its `todo` option. Tests that trigger build errors show macOS notifications (from `src/notifier.js`) and take ~10 s each.
+
+Build output from manual runs (`js/`, `css/`, `images/`, `dist/`) is gitignored. To test against a real project, point that project's dependency at a sibling checkout (`"@stevygee/master-builder": "../master-builder"`) and `npm install`.
 
 ## Architecture
 

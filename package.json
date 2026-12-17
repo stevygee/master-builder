@@ -11,7 +11,8 @@
 		"start": "master-builder",
 		"build": "master-builder build",
 		"deploy": "master-builder deploy",
-		"serve": "light-server -s dist/packages/master-builder -p 8080"
+		"serve": "light-server -s dist/packages/master-builder -p 8080",
+		"test": "node --test 'test/*.test.js'"
 	},
 	"repository": {
 		"type": "git",
