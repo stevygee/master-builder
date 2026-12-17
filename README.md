@@ -4,7 +4,7 @@ A reusable SCSS / JS builder, now based on esbuild!
 <img src="https://media.giphy.com/media/3ZALZoBtI1KJa/200w_d.gif" alt="Lego timelapse" width="256" height="144">
 
 ### Requirements
-- Node 20
+- Node 26
 
 ### Features
 - Super fast!
