@@ -31,7 +31,7 @@ Based on `master-builder-v7.txt`, the original plan for the esbuild rewrite. Ope
 
 ## Up next
 
-Nothing planned yet.
+- Update all dependencies and replace the zip packages: [dependency-update-plan.md](dependency-update-plan.md)
 
 ## Optional
 
