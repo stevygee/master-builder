@@ -1,32 +1,42 @@
+import { config } from './config.js';
+
 import notifier from 'node-notifier';
 
-let previouslyFailed = false;
+// Off with `"notifications": false` in the config or MASTER_BUILDER_NOTIFICATIONS=0
+const notificationsEnabled = config.notifications !== false && process.env.MASTER_BUILDER_NOTIFICATIONS !== '0';
 
-export let envPlugin = {
-	name: 'master-builder-esbuild-notifier',
-	setup( build ) {
-		build.onEnd( (res) => {
-			if ( res.errors.length > 0 ) {
-				const e = res.errors[0]; // don't spam OS, display first error only
+const send = options => notifier.notify( { 'app-name': 'master-builder', ...options } );
 
-				const title = 'master-builder: Error during esbuild 😓';
-				const message = e.text;
-
-				notifier.notify( {
-					'app-name': 'my app',
-					title,
-					message,
-				} );
-				previouslyFailed = true;
-			} else if( previouslyFailed ) {
-				notifier.notify( {
-					'app-name': 'my app',
-					title: "🚀 Success!",
-					message: "Compiled Successfully!!",
-				} );
-
-				previouslyFailed = false;
+/**
+ * An esbuild plugin that sends an OS notification on build errors, and on the
+ * first successful build after one. Each build keeps its own state, so a
+ * passing build doesn't report another, still failing one as fixed.
+ */
+export function notifierPlugin( { notify = send, enabled = notificationsEnabled } = {} ) {
+	return {
+		name: 'master-builder-esbuild-notifier',
+		setup( build ) {
+			if ( ! enabled ) {
+				return;
 			}
-		} );
-	}
+
+			let previouslyFailed = false;
+			build.onEnd( result => {
+				if ( result.errors.length > 0 ) {
+					// Don't spam the OS: show the first error only
+					notify( {
+						title: 'master-builder: Error during esbuild 😓',
+						message: result.errors[ 0 ].text,
+					} );
+					previouslyFailed = true;
+				} else if ( previouslyFailed ) {
+					notify( {
+						title: '🚀 Success!',
+						message: 'Compiled Successfully!!',
+					} );
+					previouslyFailed = false;
+				}
+			} );
+		},
+	};
 }

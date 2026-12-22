@@ -8,7 +8,7 @@
 		},
 		{
 			"title": "images",
-			"sourceFolder": "./example/src/images",
+			"sourceFolder": "./example/images",
 			"sourceFiles": ["*.{jpg,png,gif,svg}"],
 			"destinationFolder": "./images"
 		}

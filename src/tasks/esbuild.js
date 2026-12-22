@@ -1,10 +1,12 @@
-import { config } from '../config.js';
-import { envPlugin as notifierPlugin } from '../notifier.js';
-
-import log from 'fancy-log';
-import colors from 'ansi-colors';
+import { config, analyze } from '../config.js';
+import { notifierPlugin } from '../notifier.js';
+import { toPosix } from '../util.js';
 
 import { glob } from 'glob';
+import path from 'node:path';
+import { mkdir, writeFile } from 'node:fs/promises';
+import log from 'fancy-log';
+import colors from 'ansi-colors';
 
 import * as esbuild from 'esbuild';
 import { sassPlugin } from 'esbuild-sass-plugin';
@@ -19,102 +21,73 @@ import {
 	resolveToEsbuildTarget,
 } from 'esbuild-plugin-browserslist';
 
-export default async function perform( scriptsFormat, processStyles ) {
-	let entryPoints = [];
+/**
+ * Print esbuild's size report and save the metafile to
+ * `<distRoot>/meta-<format>.json`, for https://esbuild.github.io/analyze/
+ */
+async function reportAnalysis( metafile, scriptsFormat ) {
+	const title = scriptsFormat === 'esm' ? 'ES module scripts and styles' : 'other scripts';
+	const file = path.join( config.dist.distRoot, `meta-${scriptsFormat}.json` );
+	await mkdir( config.dist.distRoot, { recursive: true } );
+	await writeFile( file, JSON.stringify( metafile ) );
+	log( `${colors.cyan( `Bundle analysis (${title}):` )}\n${await esbuild.analyzeMetafile( metafile )}\nSaved ${colors.blue( file )}, open it in https://esbuild.github.io/analyze/` );
+}
 
-	// loop through files in config and fill an array with entry points
+/** `blocks.v1/[name].js` → `blocks.v1/[name]`; dots in folder names are kept. */
+const stripExtension = p => p.slice( 0, p.length - path.posix.extname( p ).length );
 
-	let inputFiles = { scripts: [], styles: [] };
+const isObject = v => v !== null && typeof v === 'object' && ! Array.isArray( v );
 
-	// scripts
-	if ( config.scripts.files ) {
-		inputFiles.scripts.push( ...config.scripts.files );
+/**
+ * Apply `esbuild.settings` from the config: objects (loader, define, alias…)
+ * are merged by key, plugins are added after the built-in ones, and all other
+ * values replace the defaults.
+ */
+export function mergeSettings( defaults, overrides ) {
+	const merged = { ...defaults };
+	for ( const [ key, value ] of Object.entries( overrides ) ) {
+		if ( key === 'plugins' && Array.isArray( value ) ) {
+			merged.plugins = [ ...( defaults.plugins ?? [] ), ...value ];
+		} else if ( isObject( value ) && isObject( defaults[ key ] ) ) {
+			merged[ key ] = { ...defaults[ key ], ...value };
+		} else {
+			merged[ key ] = value;
+		}
 	}
-	// styles
-	if ( config.styles.files && processStyles ) {
-		inputFiles.styles.push( ...config.styles.files );
-	}
+	return merged;
+}
 
-	let legacyScriptsCount = 0;
-	let legacyStylesCount  = 0;
+/**
+ * The entry points of one pass: ES-module scripts and all styles for `esm`,
+ * the other scripts for `iife`.
+ */
+async function collectEntryPoints( scriptsFormat ) {
+	const esm = scriptsFormat === 'esm';
+	const entries = [
+		...( config.scripts?.files ?? [] ).filter( v => ( v.format === 'esm' ) === esm ),
+		...( esm ? config.styles?.files ?? [] : [] ),
+	];
 
-	// scripts: legacy mode
-	if ( config.scripts.files ) {
-		for ( let v of config.scripts.files ) {
-			// uses new format, skip
-			if ( 'sourceFolder' in v ) {
-				//console.log('skip in legacy mode', v.outputName);
-				continue;
-			}
+	const entryPoints = [];
+	for ( const v of entries ) {
+		const outputPattern = stripExtension( v.outputName );
+		// sourceFolder works with or without a trailing /
+		const sourceFolder = path.posix.normalize( toPosix( v.sourceFolder ) );
 
-			for ( let f of v.sourceFiles ) {
-				let input = v.outputName;
-				let outputName = input.substr( 0, input.lastIndexOf('.') ) || input; // remove file extension
-
-				entryPoints.push( { in: f, out: v.destinationFolder + '/' + outputName } );
-				legacyScriptsCount++;
+		for ( const sourceFile of v.sourceFiles ) {
+			for ( const f of await glob( path.posix.join( sourceFolder, sourceFile ), { posix: true } ) ) {
+				// Path below sourceFolder, without extension, in the output pattern and folder
+				const name = stripExtension( path.posix.relative( sourceFolder, f ) );
+				entryPoints.push( { in: f, out: `${v.destinationFolder}/${outputPattern.replace( '[name]', name )}` } );
 			}
 		}
 	}
+	return entryPoints;
+}
 
-	// styles: legacy mode
-	if ( config.styles.sourceFiles && processStyles ) {
-		for ( let v of config.styles.sourceFiles ) {
-			const fileNames = await glob( v );
-			for ( let f of fileNames ) {
-				let input = f;
-				let outputName = input.substr( 0, input.lastIndexOf('.') ) || input; // remove file extension
-				outputName = outputName.replace( 'src/', '' ); // Assume base dir (known limitation)
-
-				entryPoints.push( { in: f, out: config.styles.destinationFolder + '/' + outputName } );
-				legacyStylesCount++;
-			}
-		}
-	}
-
-	if ( legacyScriptsCount > 0 ) {
-		log( colors.bold( colors.red( `Building ${legacyScriptsCount} scripts in legacy format, consider updating your config.` ) ) );
-	}
-
-	if ( legacyStylesCount > 0 ) {
-		log( colors.bold( colors.red( `Building ${legacyStylesCount} styles in legacy format, consider updating your config.` ) ) );
-	}
-
-	// collect entry points
-	for ( let [key, group] of Object.entries( inputFiles ) ) {
-		for ( let v of group ) {
-			// doesn't use new format, skip
-			if ( ! 'sourceFolder' in v ) {
-				//console.log('skip in new mode', v.outputName);
-				continue;
-			}
-
-			let outputPattern = v.outputName;
-			outputPattern = outputPattern.substr( 0, outputPattern.lastIndexOf('.') ) || outputPattern; // remove file extension
-
-			for ( let v2 of v.sourceFiles ) {
-				const filePath = v.sourceFolder + v2;
-				const fileNames = await glob( filePath );
-
-				for ( let f of fileNames ) {
-					let outputName = './' + f;
-					outputName = outputName.replace( v.sourceFolder, '' ); // remove base dir
-					outputName = outputName.substr( 0, outputName.lastIndexOf('.') ) || outputName; // remove file extension
-					outputName = outputPattern.replace( '[name]', outputName ); // apply pattern
-					outputName = v.destinationFolder + '/' + outputName; // add dest dir
-
-					// Collect ESM and IIFE entry points separately
-					if ( ( key === 'scripts' &&
-						( scriptsFormat === 'esm' && 'format' in v && v.format === 'esm' ) ||
-						( scriptsFormat !== 'esm' && ( ! 'format' in v || v.format !== 'esm' ) ) ) ||
-						key === 'styles' ) {
-						entryPoints.push( { in: f, out: outputName } );
-					}
-				}
-			}
-		}
-	}
-
+/** Build (or, in development, watch) one pass: `esm` or `iife`. */
+export default async function perform( scriptsFormat ) {
+	const entryPoints = await collectEntryPoints( scriptsFormat );
 	if ( entryPoints.length < 1 ) {
 		return;
 	}
@@ -122,8 +95,8 @@ export default async function perform( scriptsFormat, processStyles ) {
 	let settings = {
 		entryPoints,
 		bundle: true,
-		splitting: scriptsFormat === 'esm' && config.scripts.chunkNames ? true : false,
-		chunkNames: config.scripts.chunkNames ? config.scripts.chunkNames : './js/[name]-[hash]',
+		splitting: scriptsFormat === 'esm' && !! config.scripts?.chunkNames,
+		chunkNames: config.scripts?.chunkNames ?? './js/[name]-[hash]',
 		write: true,
 		minify: config.env.mode === 'production',
 		sourcemap: config.env.mode === 'development',
@@ -132,44 +105,49 @@ export default async function perform( scriptsFormat, processStyles ) {
 			'.js': 'jsx',
 		},
 		external: [ '*.gif', '*.jpeg', '*.jpg', '*.png', '*.webp', '*.svg', '*.woff2', '*.woff' ],
-		/*target: [
-			'es2017', // TODO: Allow target override (instead of browserslist)
-		],*/
-		//metafile: true,
 		logLevel: 'info',
 		outdir: './',
 		plugins: [
-			esbuildPluginBrowserslist( browserslist(), {
+			// Targets come from browserslist, unless esbuild.settings sets `target`
+			...( config.esbuild?.settings?.target ? [] : [ esbuildPluginBrowserslist( browserslist(), {
 				printUnknownTargets: false,
-			} ),
-			// TODO: Try different SASS plugin if source maps don't work here and browserlist won't get found
+			} ) ] ),
 			sassPlugin( {
 				embedded: true,
 				//type: 'local-css',
-				async transform( source, resolveDir ) {
+				async transform( source, resolveDir, filePath ) {
 					const { css } = await postcss( [
 						autoprefixer,
 						postcssPresetEnv( { stage: 0 } ),
-					] ).process( source, { from: resolveDir } );
+					] ).process( source, {
+						// The file itself, not its folder: source map paths are relative
+						// to `to`, and esbuild reads them relative to the .scss file
+						from: filePath,
+						to: filePath,
+						// Keep the Sass map (inline in `source`) when esbuild writes maps;
+						// `settings` is read when the transform runs, after the overrides
+						map: settings.sourcemap ? { inline: true, sourcesContent: true } : false,
+					} );
 					return css;
 				},
 			} ),
-			notifierPlugin,
+			notifierPlugin(),
 		],
 	};
 
 	// Apply overrides to settings
-	let overrides = config.esbuild && config.esbuild.settings ? config.esbuild.settings : {};
-	if ( overrides ) {
-		settings = {...settings, ...overrides};
-	}
+	settings = mergeSettings( settings, config.esbuild?.settings ?? {} );
 
 	if ( config.env.mode === 'development' ) {
-		let ctx = await esbuild.context( settings );
+		const ctx = await esbuild.context( settings );
 		await ctx.watch();
 	} else {
-		let result = await esbuild.build( settings );
-
-		//console.log( await esbuild.analyzeMetafile( result.metafile ) );
+		if ( analyze ) {
+			settings.metafile = true;
+		}
+		const result = await esbuild.build( settings );
+		if ( analyze ) {
+			await reportAnalysis( result.metafile, scriptsFormat );
+		}
 	}
 }

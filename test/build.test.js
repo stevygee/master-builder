@@ -1,9 +1,13 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { stripVTControlCharacters } from 'node:util';
+import { SourceMap } from 'node:module';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 
 import {
 	createProject, cleanupProjects, runBuilder, listFiles, read, exists,
-	isMinified, baseProject, baseConfig, startBuilder, waitFor,
+	isMinified, baseProject, baseConfig, startBuilder, startDev, waitFor, sleep,
 } from './helpers.js';
 
 after( cleanupProjects );
@@ -89,7 +93,34 @@ describe( 'development mode', () => {
 	it( 'does not minify', async () => {
 		assert.ok( ! isMinified( await read( dir, 'js/legacy.js' ) ), result );
 	} );
+
+	it( 'maps the CSS to the SCSS files and lines', async () => {
+		await assertScssMap( dir );
+	} );
 } );
+
+/** Check that css/style.css.map points to the SCSS sources of baseProject(). */
+async function assertScssMap( dir ) {
+	const data = JSON.parse( await read( dir, 'css/style.css.map' ) );
+	assert.deepEqual( [ ...data.sources ].sort(), [ '../src/scss/_headings.scss', '../src/scss/style.scss' ] );
+	for ( const source of data.sources ) {
+		assert.ok( existsSync( path.resolve( dir, 'css', source ) ), source );
+	}
+
+	// Where a CSS line starts, in its source: [ file name, line ] (1-based)
+	const map = new SourceMap( data );
+	const lines = ( await read( dir, 'css/style.css' ) ).split( '\n' );
+	const origin = text => {
+		const i = lines.findIndex( l => l.includes( text ) );
+		assert.ok( i >= 0, `no "${text}" in the CSS` );
+		const entry = map.findEntry( i, lines[ i ].indexOf( text ) );
+		return [ path.basename( entry.originalSource ?? '' ), entry.originalLine + 1 ];
+	};
+	// Works for minified CSS too: first match on the line
+	assert.deepEqual( origin( 'h1' ), [ '_headings.scss', 1 ] );
+	assert.deepEqual( origin( '.wrap .inner' ), [ 'style.scss', 2 ] );
+	assert.deepEqual( origin( '-webkit-user-select' ), [ 'style.scss', 2 ] );
+}
 
 describe( 'entry points and output names', () => {
 	it( 'applies the [name] pattern and keeps nested folders', async () => {
@@ -114,7 +145,24 @@ describe( 'entry points and output names', () => {
 		}
 	} );
 
-	it( 'still builds the legacy config format and warns about it', async () => {
+	it( 'keeps dots in folder names of the output pattern', async () => {
+		const config = baseConfig();
+		config.scripts.files = [ {
+			sourceFolder: './src/js/',
+			sourceFiles: [ 'legacy.js' ],
+			destinationFolder: './js',
+			outputName: 'v1.2/[name]',
+		} ];
+		const dir = await createProject( baseProject( { '.master-builder': config } ) );
+
+		const result = await runBuilder( dir, [ 'build' ] );
+		assert.equal( result.code, 0, result.output );
+		assert.deepEqual( await listFiles( `${dir}/js` ), [ 'v1.2/legacy.js' ] );
+	} );
+} );
+
+describe( 'config', () => {
+	it( 'refuses the legacy config format and keeps existing output', async () => {
 		const dir = await createProject( baseProject( {
 			'.master-builder': {
 				scripts: {
@@ -132,20 +180,19 @@ describe( 'entry points and output names', () => {
 				},
 				dist: { cleanFiles: [] },
 			},
+			'js/old.js': "console.log( 'old' );\n",
 		} ) );
 
-		// This config has no dist files, so only the build output is checked.
 		const result = await runBuilder( dir, [ 'build' ] );
 
-		assert.ok( exists( dir, 'js/app.js' ), result.output );
-		// Legacy styles drop the leading "src/" and keep the rest of the path.
-		assert.ok( exists( dir, 'css/scss/style.css' ), result.output );
-		assert.match( result.output, /Building 1 scripts in legacy format/ );
-		assert.match( result.output, /Building 1 styles in legacy format/ );
+		assert.equal( result.code, 1, result.output );
+		assert.match( result.output, /no longer supported/ );
+		assert.match( result.output, /1 entry in "scripts\.files" without "sourceFolder"/ );
+		assert.match( result.output, /"styles\.sourceFiles"/ );
+		assert.ok( exists( dir, 'js/old.js' ), 'clean should not run' );
+		assert.ok( ! exists( dir, 'js/app.js' ), result.output );
 	} );
-} );
 
-describe( 'config', () => {
 	it( 'applies esbuild.settings overrides', async () => {
 		const config = baseConfig();
 		config.esbuild = { settings: { minify: false } };
@@ -186,5 +233,234 @@ describe( 'clean', () => {
 		assert.ok( ! exists( dir, 'css/old.css' ) );
 		assert.ok( ! exists( dir, 'dist/old/file.txt' ) );
 		assert.ok( exists( dir, 'js/notes.txt' ) );
+	} );
+} );
+
+describe( 'errors', () => {
+	it( 'a failed build exits non-zero and skips dist', async () => {
+		const dir = await createProject( baseProject( {
+			'src/js/legacy.js': 'let x = ;\n',
+		} ) );
+
+		const result = await runBuilder( dir, [ 'build' ] );
+		assert.equal( result.code, 1, result.output );
+		assert.match( result.output, /build failed/ );
+		assert.ok( ! exists( dir, 'dist/packages/pkg' ), 'dist should not run' );
+	} );
+
+	it( 'a failed deploy does not create a zip', async () => {
+		const dir = await createProject( baseProject( {
+			'src/scss/style.scss': '.wrap { color: ; \n',
+		} ) );
+
+		const result = await runBuilder( dir, [ 'deploy' ] );
+		assert.equal( result.code, 1, result.output );
+		assert.ok( ! exists( dir, 'dist/packages/pkg.zip' ), 'compress should not run' );
+	} );
+
+	it( 'a missing readme file fails the build', async () => {
+		const config = baseConfig();
+		config.dist.readmeName = './missing.txt';
+		const dir = await createProject( baseProject( { '.master-builder': config } ) );
+
+		const result = await runBuilder( dir, [ 'build' ] );
+		assert.equal( result.code, 1, result.output );
+		assert.match( result.output, /missing\.txt/ );
+	} );
+
+	it( 'stops for an unknown task name', async () => {
+		const dir = await createProject( baseProject( { 'js/old.js': 'old' } ) );
+
+		const result = await runBuilder( dir, [ 'biuld' ] );
+		assert.equal( result.code, 1, result.output );
+		assert.match( result.output, /Unknown task "biuld"/ );
+		assert.ok( exists( dir, 'js/old.js' ), 'clean should not run' );
+	} );
+} );
+
+describe( 'tasks and modes', () => {
+	it( 'the dev task builds in development mode', async () => {
+		const dir = await createProject( baseProject() );
+		const builder = await startDev( dir, [ 'dev' ] );
+		await builder.stop();
+		assert.ok( exists( dir, 'js/legacy.js.map' ), 'expected source maps' );
+	} );
+
+	it( 'config= works without a task name', async () => {
+		const files = baseProject( { 'custom.json': baseConfig() } );
+		delete files[ '.master-builder' ];
+		const dir = await createProject( files );
+
+		const builder = startBuilder( dir, [ 'config=custom.json' ] );
+		try {
+			await waitFor( () => exists( dir, 'js/legacy.js' ), { timeout: 10000, message: 'build with custom config' } );
+			await sleep( 300 );
+		} finally {
+			await builder.stop();
+		}
+		assert.ok( exists( dir, 'js/legacy.js.map' ), 'expected development mode' );
+	} );
+
+	it( 'config= works before the task name', async () => {
+		const files = baseProject( { 'custom.json': baseConfig() } );
+		delete files[ '.master-builder' ];
+		const dir = await createProject( files );
+
+		const result = await runBuilder( dir, [ 'config=custom.json', 'build' ] );
+		assert.equal( result.code, 0, result.output );
+		assert.ok( isMinified( await read( dir, 'js/legacy.js' ) ), 'expected production mode' );
+	} );
+} );
+
+describe( 'missing config', () => {
+	it( 'a missing config file gives a clear error', async () => {
+		const dir = await createProject( {} );
+		const result = await runBuilder( dir, [ 'build' ] );
+		assert.equal( result.code, 1, result.output );
+		assert.doesNotMatch( result.output, /TypeError/ );
+		assert.match( result.output, /No config file found: \.master-builder/ );
+	} );
+
+	it( 'a missing config= file gives a clear error', async () => {
+		const dir = await createProject( baseProject() );
+		const result = await runBuilder( dir, [ 'build', 'config=nope.json' ] );
+		assert.equal( result.code, 1, result.output );
+		assert.match( result.output, /No config file found: nope\.json/ );
+	} );
+
+	it( 'invalid JSON gives a clear error', async () => {
+		const dir = await createProject( baseProject( { '.master-builder': '{ "scripts": ' } ) );
+		const result = await runBuilder( dir, [ 'build' ] );
+		assert.equal( result.code, 1, result.output );
+		assert.match( result.output, /Could not read config file \.master-builder/ );
+	} );
+
+	it( 'build needs a dist section', async () => {
+		const config = baseConfig();
+		delete config.dist;
+		const dir = await createProject( baseProject( { '.master-builder': config, 'js/old.js': 'old' } ) );
+
+		const result = await runBuilder( dir, [ 'build' ] );
+		assert.equal( result.code, 1, result.output );
+		assert.match( result.output, /"dist" is required for build/ );
+		assert.ok( exists( dir, 'js/old.js' ), 'clean should not run' );
+	} );
+
+	it( 'scripts and styles are optional', async () => {
+		const config = baseConfig();
+		delete config.scripts;
+		delete config.styles;
+		const dir = await createProject( baseProject( { '.master-builder': config } ) );
+
+		const result = await runBuilder( dir, [ 'build' ] );
+		assert.equal( result.code, 0, result.output );
+		assert.ok( exists( dir, 'dist/packages/pkg/images/logo.svg' ) );
+		assert.ok( ! exists( dir, 'js/legacy.js' ) );
+	} );
+} );
+
+describe( 'config details', () => {
+	it( 'accepts sourceFolder without a trailing slash', async () => {
+		const config = baseConfig();
+		config.scripts.files[ 1 ].sourceFolder = './src/js';
+		config.styles.files[ 0 ].sourceFolder = 'src/scss';
+		const dir = await createProject( baseProject( { '.master-builder': config } ) );
+
+		const result = await runBuilder( dir, [ 'build' ] );
+		assert.equal( result.code, 0, result.output );
+		assert.ok( exists( dir, 'js/legacy.js' ), result.output );
+		assert.ok( exists( dir, 'css/style.css' ), result.output );
+	} );
+
+	it( 'merges esbuild.settings objects with the defaults', async () => {
+		const config = baseConfig();
+		config.esbuild = { settings: { loader: { '.txt': 'text' }, define: { WHO: '"merged"' } } };
+		const dir = await createProject( baseProject( {
+			'.master-builder': config,
+			'src/js/data.txt': 'text-marker',
+			// JSX needs the default .js loader, the import needs the added .txt loader
+			'src/js/legacy.js': "import data from './data.txt';\nconst h = ( t ) => t;\nconsole.log( data, WHO, <div /> );\n",
+		} ) );
+
+		const result = await runBuilder( dir, [ 'build' ] );
+		assert.equal( result.code, 0, result.output );
+		const code = await read( dir, 'js/legacy.js' );
+		assert.match( code, /text-marker/ );
+		assert.match( code, /merged/ );
+		// Sass still works, so the plugins were kept
+		assert.ok( exists( dir, 'css/style.css' ) );
+	} );
+
+	it( 'warns about a missing copy folder or file, but not about dist', async () => {
+		const config = baseConfig();
+		config.copy.push( { title: 'fonts', sourceFolder: './src/fonts', sourceFiles: [ '*' ], destinationFolder: './fonts' } );
+		config.copy.push( { title: 'docs', sourceFolder: './', sourceFiles: [ 'readme.txt', 'missing.pdf' ], destinationFolder: './docs' } );
+		config.dist.files.push( { title: 'vendor', sourceFolder: './vendor', sourceFiles: [ '**/*' ], destinationFolder: '/vendor' } );
+		const dir = await createProject( baseProject( { '.master-builder': config } ) );
+
+		const result = await runBuilder( dir, [ 'build' ] );
+		assert.equal( result.code, 0, result.output );
+		const output = stripVTControlCharacters( result.output );
+		assert.match( output, /Skipped fonts: folder \.\/src\/fonts not found/ );
+		assert.match( output, /Skipped docs: missing\.pdf not found/ );
+		assert.doesNotMatch( output, /vendor/ );
+		assert.ok( exists( dir, 'docs/readme.txt' ) );
+	} );
+} );
+
+describe( 'esbuild options', () => {
+	it( 'esbuild.settings.target replaces browserslist', async () => {
+		const config = baseConfig();
+		config.esbuild = { settings: { target: 'es2015' } };
+		// .browserslistrc alone would keep ?? (safari 14 supports it)
+		const dir = await createProject( baseProject( { '.master-builder': config, '.browserslistrc': 'safari 14\n' } ) );
+
+		const result = await runBuilder( dir, [ 'build' ] );
+		assert.equal( result.code, 0, result.output );
+		assert.doesNotMatch( await read( dir, 'js/legacy.js' ), /\?\?/ );
+	} );
+
+	it( 'analyze prints the bundle analysis and keeps the metafiles after deploy', async () => {
+		const dir = await createProject( baseProject() );
+
+		const result = await runBuilder( dir, [ 'deploy', 'analyze' ] );
+		assert.equal( result.code, 0, result.output );
+		const output = stripVTControlCharacters( result.output );
+		assert.match( output, /Bundle analysis \(ES module scripts and styles\)/ );
+		assert.match( output, /Bundle analysis \(other scripts\)/ );
+		assert.match( output, /js\/legacy\.js/ );
+		const meta = JSON.parse( await read( dir, 'dist/meta-iife.json' ) );
+		assert.ok( meta.outputs[ 'js/legacy.js' ], Object.keys( meta.outputs ).join( ', ' ) );
+		assert.deepEqual( await listFiles( `${dir}/dist` ), [ 'meta-esm.json', 'meta-iife.json', 'packages/pkg.zip', 'pkg-readme.txt' ] );
+	} );
+
+	it( 'builds without analysis by default', async () => {
+		const dir = await createProject( baseProject() );
+
+		const result = await runBuilder( dir, [ 'build' ] );
+		assert.equal( result.code, 0, result.output );
+		assert.doesNotMatch( result.output, /Bundle analysis/ );
+		assert.ok( ! exists( dir, 'dist/meta-esm.json' ) );
+	} );
+} );
+
+describe( 'source maps in production', () => {
+	it( 'maps the CSS to the SCSS sources when esbuild.settings turns maps on', async () => {
+		const config = baseConfig();
+		config.esbuild = { settings: { sourcemap: true } };
+		const dir = await createProject( baseProject( { '.master-builder': config } ) );
+
+		const result = await runBuilder( dir, [ 'build' ] );
+		assert.equal( result.code, 0, result.output );
+		await assertScssMap( dir );
+	} );
+
+	it( 'writes no CSS source map by default', async () => {
+		const dir = await createProject( baseProject() );
+
+		const result = await runBuilder( dir, [ 'build' ] );
+		assert.equal( result.code, 0, result.output );
+		assert.doesNotMatch( await read( dir, 'css/style.css' ), /sourceMappingURL/ );
+		assert.ok( ! exists( dir, 'css/style.css.map' ) );
 	} );
 } );

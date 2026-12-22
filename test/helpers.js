@@ -38,7 +38,7 @@ export async function cleanupProjects() {
 /** Run the CLI to completion in `cwd` with the given arguments. */
 export function runBuilder( cwd, args = [], { timeout = 60000 } = {} ) {
 	return new Promise( ( resolve, reject ) => {
-		const child = spawn( process.execPath, [ BIN, ...args ], { cwd, env: { ...process.env, NO_COLOR: '1' } } );
+		const child = spawn( process.execPath, [ BIN, ...args ], { cwd, env: { ...process.env, NO_COLOR: '1', MASTER_BUILDER_NOTIFICATIONS: '0' } } );
 		let output = '';
 		child.stdout.on( 'data', d => output += d );
 		child.stderr.on( 'data', d => output += d );
@@ -58,7 +58,7 @@ export function runBuilder( cwd, args = [], { timeout = 60000 } = {} ) {
  * output so far. Call `stop()` when done.
  */
 export function startBuilder( cwd, args = [] ) {
-	const child = spawn( process.execPath, [ BIN, ...args ], { cwd, env: { ...process.env, NO_COLOR: '1' } } );
+	const child = spawn( process.execPath, [ BIN, ...args ], { cwd, env: { ...process.env, NO_COLOR: '1', MASTER_BUILDER_NOTIFICATIONS: '0' } } );
 	let output = '';
 	child.stdout.on( 'data', d => output += d );
 	child.stderr.on( 'data', d => output += d );

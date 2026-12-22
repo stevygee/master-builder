@@ -6,18 +6,22 @@ import colors from 'ansi-colors';
 import cpy from 'cpy';
 
 export default async function perform() {
-	let destPathPrefix = config.dist.distRoot + "/packages/" + config.dist.packageName;
+	const { distRoot, packageName, readmeName } = config.dist;
 
 	// Copy files to package dir
-	await copyFiles( config.dist.files, destPathPrefix );
+	await copyFiles( config.dist.files, `${distRoot}/packages/${packageName}` );
 
-	// Copy readme file
-	await cpy( config.dist.readmeName, config.dist.distRoot, {
+	// Copy readme file, if set
+	if ( ! readmeName ) {
+		return;
+	}
+	const res = await cpy( readmeName, distRoot, {
+		// Copy to distRoot itself, not to a subfolder named after the source path
+		flat: true,
 		// Add package name to filename
-		rename: basename => `${config.dist.packageName}-${basename}`,
-	} ).then( (res) => {
-		log( `Copied ${colors.bold( `readme:` )} ${colors.magenta( res.length )}` );
-	} ).catch( (err) => {
-		log( colors.bold( colors.red( err.name + ': ' + err.message ) ) );
+		rename: ( source, destination ) => {
+			destination.name = `${packageName}-${source.name}`;
+		},
 	} );
+	log( `Copied ${colors.bold( 'readme:' )} ${colors.magenta( res.length )}` );
 }
